@@ -5,11 +5,13 @@ import plotly.graph_objects as go
 import numpy as np
 import io
 import os
+import re # ファイル名クリーニング用に追加
 
 # ページ設定
 st.set_page_config(page_title="トレード分析レポート", layout="wide")
 
 # --- データ処理関数 ---
+@st.cache_data # データをキャッシュして動作を安定させる
 def process_data(uploaded_file):
     try:
         try:
@@ -31,7 +33,6 @@ def process_data(uploaded_file):
 
         # 日付処理
         df['Open Time'] = pd.to_datetime(df['Open Time'])
-        # タイムゾーン削除
         if df['Open Time'].dt.tz is not None:
             df['Open Time'] = df['Open Time'].dt.tz_localize(None)
             
@@ -63,7 +64,6 @@ def process_data(uploaded_file):
         df = df.sort_values('Open Time')
         return df
     except Exception as e:
-        st.error(f"データ処理エラー: {e}")
         return None
 
 # --- 指標算出関数 ---
@@ -89,7 +89,6 @@ def calculate_metrics(df_calc, is_overall=False):
     
     gross_profit = wins.sum()
     gross_loss = abs(losses.sum())
-    # Excelエラー回避のため無限大(inf)は0扱いや大きな数字にする手もあるが、ここでは計算上そのままにして出力時にケアする
     pf = (gross_profit / gross_loss) if gross_loss > 0 else float('inf')
 
     target_col = 'TotalPL_Daily' if is_overall else 'TradeProfit_Swap'
@@ -112,43 +111,40 @@ def calculate_metrics(df_calc, is_overall=False):
         "Expectancy": expectancy
     }
 
-# --- Excel生成関数 (安全強化版) ---
-def to_excel(df_source, overall_metrics, symbol_df, monthly_cb):
+# --- Excel生成関数 (キャッシュ化) ---
+@st.cache_data
+def to_excel(df_source, overall_metrics, symbol_data_list, monthly_cb_data):
+    # データフレームの再構築（キャッシュ互換性のため）
+    symbol_df = pd.DataFrame(symbol_data_list)
+    monthly_cb = pd.DataFrame(monthly_cb_data)
+
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
         
-        # --- 1. Summary シート ---
-        # 無限大(inf)が含まれているとエラーになるので文字列に置換
+        # 1. Summary
         safe_metrics = overall_metrics.copy()
         for k, v in safe_metrics.items():
             if v == float('inf') or v == float('-inf'):
                 safe_metrics[k] = "Infinity"
-        
-        pd.DataFrame([safe_metrics]).T.to_excel(writer, sheet_name='Overall Summary', header=False)
+        pd.DataFrame([safe_metrics]).T.to_excel(writer, sheet_name='Summary', header=False)
 
-        # --- 2. By Symbol シート ---
-        if symbol_df is not None:
-            # 無限大を置換
+        # 2. Symbol
+        if not symbol_df.empty:
             symbol_df_clean = symbol_df.replace([np.inf, -np.inf], "Infinity")
             symbol_df_clean.to_excel(writer, sheet_name='By Symbol', index=False)
 
-        # --- 3. Monthly Cashback シート ---
-        if monthly_cb is not None:
+        # 3. Monthly CB
+        if not monthly_cb.empty:
             monthly_cb.to_excel(writer, sheet_name='Monthly Cashback', index=False)
 
-        # --- 4. All Data シート (最重要: 型変換) ---
+        # 4. All Data
         export_cols = ['Open Time', 'Type', 'Item', 'Size', 'Price', 'Profit', 'Swap', 'TradeProfit_Swap', 'IsCashback']
         export_df = df_source[export_cols].copy()
         
-        # 日付を「文字列」に強制変換 (Excelのタイムゾーンエラーを100%回避)
+        # 型変換 (エラー回避の要)
         export_df['Open Time'] = export_df['Open Time'].astype(str)
-        
-        # Booleanを数値に (True/False -> 1/0)
         export_df['IsCashback'] = export_df['IsCashback'].astype(int)
-        
-        # 無限大やNaNを空文字に
-        export_df = export_df.replace([np.inf, -np.inf], 0)
-        export_df = export_df.fillna("")
+        export_df = export_df.replace([np.inf, -np.inf], 0).fillna("")
 
         export_df.to_excel(writer, sheet_name='All Data', index=False)
         
@@ -165,10 +161,9 @@ if uploaded_file is not None:
     if raw_df is not None:
         target_df = raw_df[raw_df['IsTrade'] | raw_df['IsCashback']].copy()
         
-        # メトリクス計算
         overall_metrics = calculate_metrics(target_df, is_overall=True)
 
-        # 通貨ペア別計算
+        # データ準備（辞書型やリスト型にしてキャッシュ関数に渡す）
         trade_items = raw_df[raw_df['IsTrade']]['Item'].dropna().unique().tolist()
         symbol_data_list = []
         for item in trade_items:
@@ -176,43 +171,45 @@ if uploaded_file is not None:
             m = calculate_metrics(sub_df, is_overall=False)
             if m:
                 symbol_data_list.append({
-                    "通貨ペア": item,
-                    "トレード損益": m['Trade PL'],
+                    "Symbol": item,
+                    "Trade PL": m['Trade PL'],
                     "PF": m['PF'],
-                    "勝率(%)": m['Win Rate'],
-                    "R/R": m['Risk Reward'],
-                    "取引数": m['Count'],
-                    "最大DD": m['Max Drawdown'],
-                    "期待値": m['Expectancy']
+                    "Win Rate": m['Win Rate'],
+                    "RR": m['Risk Reward'],
+                    "Count": m['Count'],
+                    "Max DD": m['Max Drawdown'],
+                    "Expectancy": m['Expectancy']
                 })
-        df_symbol = pd.DataFrame(symbol_data_list)
-
-        # 月別CB
+        
+        # 月別CBデータ準備
         monthly_cb = raw_df[raw_df['IsCashback']].groupby('Month')['CashbackAmount'].sum().reset_index()
         monthly_cb['Month'] = monthly_cb['Month'].astype(str)
+        monthly_cb_data = monthly_cb.to_dict('records')
 
         # --- Excel作成 ---
         try:
-            input_filename_root = os.path.splitext(uploaded_file.name)[0]
-            output_filename = f"{input_filename_root}_report_FULL.xlsx"
+            excel_data = to_excel(raw_df, overall_metrics, symbol_data_list, monthly_cb_data)
 
-            excel_data = to_excel(raw_df, overall_metrics, df_symbol, monthly_cb)
+            # 【重要】ファイル名を安全な英語名に強制変換
+            # 例: "2024年履歴.csv" -> "report_2024.xlsx"
+            input_name = os.path.splitext(uploaded_file.name)[0]
+            # 日本語や記号を削除し、英数字のみ残す
+            safe_name = re.sub(r'[^a-zA-Z0-9]', '_', input_name)
+            output_filename = f"report_{safe_name}.xlsx"
 
             st.download_button(
                 label="📥 完全版レポートをExcelでダウンロード",
                 data=excel_data,
-                file_name=output_filename,
+                file_name=output_filename,  # ここが安全な名前に変わりました
                 mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                 use_container_width=True
             )
         except Exception as e:
-            # 万が一のエラー時に詳細を表示
             st.error(f"Excel作成エラー: {e}")
-            st.info("※ requirements.txt に xlsxwriter が含まれているか確認してください。")
 
         st.markdown("---")
 
-        # 画面表示
+        # 表示エリア
         st.header("1. 全体成績 (Overall)")
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("総合計損益 (CB込)", f"{overall_metrics['Total Net PL']:,.0f}")
@@ -222,10 +219,10 @@ if uploaded_file is not None:
 
         d1, d2, d3, d4 = st.columns(4)
         pf_display = "Infinity" if overall_metrics['PF'] == float('inf') else f"{overall_metrics['PF']:.2f}"
-        d1.metric("プロフィットファクター", pf_display)
+        d1.metric("PF", pf_display)
         d2.metric("勝率", f"{overall_metrics['Win Rate']:.1f}%")
         d3.metric("R/R", f"{overall_metrics['Risk Reward']:.2f}")
-        d4.metric("取引回数", f"{overall_metrics['Count']}回")
+        d4.metric("回数", f"{overall_metrics['Count']}回")
 
         st.subheader("資産推移 (CB込み)")
         daily_agg = target_df.groupby('Open Time')[['TotalPL_Daily']].sum().reset_index().sort_values('Open Time')
@@ -244,7 +241,8 @@ if uploaded_file is not None:
 
         st.markdown("---")
         st.header("2. 通貨ペア別成績 (CB抜き)")
-        st.dataframe(df_symbol.style.format({"トレード損益": "{:,.0f}", "PF": "{:.2f}", "勝率(%)": "{:.1f}", "R/R": "{:.2f}", "最大DD": "{:,.0f}", "期待値": "{:,.0f}"}).background_gradient(subset=['トレード損益'], cmap='RdYlGn'), use_container_width=True)
+        df_symbol = pd.DataFrame(symbol_data_list)
+        st.dataframe(df_symbol.style.format({"Trade PL": "{:,.0f}", "PF": "{:.2f}", "Win Rate": "{:.1f}", "RR": "{:.2f}", "Max DD": "{:,.0f}", "Expectancy": "{:,.0f}"}).background_gradient(subset=['Trade PL'], cmap='RdYlGn'), use_container_width=True)
 
     else:
-        st.warning("CSVを確認してください")
+        st.warning("CSVの形式を確認してください")

@@ -30,8 +30,11 @@ def process_data(uploaded_file):
                 df[col] = df[col].astype(str).str.replace(' ', '').str.replace(',', '')
                 df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
 
-        # 日付処理
+        # 日付処理（【重要】Excelエラー対策：タイムゾーンを削除）
         df['Open Time'] = pd.to_datetime(df['Open Time'])
+        if df['Open Time'].dt.tz is not None:
+            df['Open Time'] = df['Open Time'].dt.tz_localize(None)
+            
         df['Date'] = df['Open Time'].dt.date
         df['Month'] = df['Open Time'].dt.to_period('M')
 
@@ -71,22 +74,15 @@ def process_data(uploaded_file):
 
 # --- 指標算出関数 ---
 def calculate_metrics(df_calc, is_overall=False):
-    """
-    is_overall=True の場合、キャッシュバックを含めた計算を行う
-    is_overall=False の場合、トレード損益のみで計算を行う（通貨ペア別など）
-    """
     if len(df_calc) == 0:
         return None
 
-    # トレード行のみ抽出（勝率やR/R計算用）
     df_trades = df_calc[df_calc['IsTrade']]
     
-    # 基本数値
-    trade_pl = df_trades['TradeProfit_Swap'].sum()  # 純粋なトレード損益
+    trade_pl = df_trades['TradeProfit_Swap'].sum()
     cashback = df_calc['CashbackAmount'].sum() if is_overall else 0
-    total_net_pl = trade_pl + cashback            # 総合計
+    total_net_pl = trade_pl + cashback
 
-    # 勝率・PF・R/R計算
     profits = df_trades['TradeProfit_Swap']
     wins = profits[profits > 0]
     losses = profits[profits <= 0]
@@ -102,21 +98,18 @@ def calculate_metrics(df_calc, is_overall=False):
     gross_loss = abs(losses.sum())
     pf = (gross_profit / gross_loss) if gross_loss > 0 else float('inf')
 
-    # ドローダウン
-    # 全体の場合はCB込みの資産推移、通貨別の場合はトレード損益のみの推移
     target_col = 'TotalPL_Daily' if is_overall else 'TradeProfit_Swap'
     cumulative = df_calc.sort_values('Open Time')[target_col].cumsum()
     running_max = cumulative.cummax()
     drawdown = cumulative - running_max
     max_drawdown_val = abs(drawdown.min())
 
-    # 期待値
     expectancy = trade_pl / count if count > 0 else 0
 
     return {
-        "Total Net PL": total_net_pl,   # 総合計(CB込)
-        "Trade PL": trade_pl,           # トレード損益(CB抜)
-        "Cashback": cashback,           # CBのみ
+        "Total Net PL": total_net_pl,
+        "Trade PL": trade_pl,
+        "Cashback": cashback,
         "Count": count,
         "Win Rate": win_rate,
         "PF": pf,
@@ -142,39 +135,39 @@ def to_excel(df_source, overall_metrics, symbol_df, monthly_cb):
 
         # Sheet 4: 全履歴
         export_cols = ['Open Time', 'Type', 'Item', 'Size', 'Price', 'Profit', 'Swap', 'TradeProfit_Swap', 'IsCashback']
-        df_source[export_cols].to_excel(writer, sheet_name='All Data', index=False)
+        
+        # データ型をExcel用に安全にする
+        export_df = df_source[export_cols].copy()
+        export_df['IsCashback'] = export_df['IsCashback'].astype(int) # True/Falseを1/0に変換
+        
+        export_df.to_excel(writer, sheet_name='All Data', index=False)
         
     return output.getvalue()
 
 # --- メインアプリ ---
 st.title("📊 トレード分析レポート")
 
-# ファイルアップロード（メインエリア上部）
 uploaded_file = st.file_uploader("CSVファイルをアップロードしてください (MT4/MT5)", type=['csv'])
 
 if uploaded_file is not None:
-    # 1. データ処理
     raw_df = process_data(uploaded_file)
     
     if raw_df is not None:
-        # 分析対象データ（トレード or CB）
         target_df = raw_df[raw_df['IsTrade'] | raw_df['IsCashback']].copy()
 
-        # -------------------------------------------
-        # 1. 全体分析 (Overall)
-        # -------------------------------------------
+        # 1. 全体分析
         overall_metrics = calculate_metrics(target_df, is_overall=True)
 
-        # 通貨ペア別データの事前計算（Excel用にも使うため）
+        # 2. 通貨ペア別分析（Excel用）
         trade_items = raw_df[raw_df['IsTrade']]['Item'].dropna().unique().tolist()
         symbol_data_list = []
         for item in trade_items:
             sub_df = raw_df[(raw_df['IsTrade']) & (raw_df['Item'] == item)]
-            m = calculate_metrics(sub_df, is_overall=False) # CBなしで計算
+            m = calculate_metrics(sub_df, is_overall=False)
             if m:
                 symbol_data_list.append({
                     "通貨ペア": item,
-                    "トレード損益": m['Trade PL'], # CB抜き
+                    "トレード損益": m['Trade PL'],
                     "PF": m['PF'],
                     "勝率(%)": m['Win Rate'],
                     "R/R": m['Risk Reward'],
@@ -184,46 +177,44 @@ if uploaded_file is not None:
                 })
         df_symbol = pd.DataFrame(symbol_data_list)
 
-        # 月別キャッシュバック
+        # 3. 月別キャッシュバック
         monthly_cb = raw_df[raw_df['IsCashback']].groupby('Month')['CashbackAmount'].sum().reset_index()
         monthly_cb['Month'] = monthly_cb['Month'].astype(str)
 
-        # --- Excelダウンロードボタン ---
+        # Excel生成（エラーハンドリング付き）
         input_filename_root = os.path.splitext(uploaded_file.name)[0]
         output_filename = f"{input_filename_root}_report_FULL.xlsx"
         
-        excel_data = to_excel(raw_df, overall_metrics, df_symbol, monthly_cb)
-
-        st.download_button(
-            label="📥 完全版レポートをExcelでダウンロード",
-            data=excel_data,
-            file_name=output_filename,
-            mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            use_container_width=True
-        )
+        try:
+            excel_data = to_excel(raw_df, overall_metrics, df_symbol, monthly_cb)
+            
+            st.download_button(
+                label="📥 完全版レポートをExcelでダウンロード",
+                data=excel_data,
+                file_name=output_filename,
+                mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                use_container_width=True
+            )
+        except Exception as e:
+            st.error(f"Excel作成中にエラーが発生しました: {e}")
+            st.warning("日付形式やデータ型に問題がある可能性があります。")
 
         st.markdown("---")
 
-        # =========================================================
-        # SECTION 1: 全体成績 (Overall Portfolio)
-        # =========================================================
+        # 表示エリア
         st.header("1. 全体成績 (Overall)")
-        
-        # 主要KPI
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("総合計損益 (CB込)", f"{overall_metrics['Total Net PL']:,.0f}", help="トレード損益 + キャッシュバック")
         k2.metric("トレード損益 (CB抜)", f"{overall_metrics['Trade PL']:,.0f}", delta_color="off", help="売買損益 + Swap")
         k3.metric("キャッシュバック計", f"{overall_metrics['Cashback']:,.0f}", delta_color="off")
         k4.metric("最大ドローダウン", f"-{overall_metrics['Max Drawdown']:,.0f}", delta_color="inverse")
 
-        # 効率性KPI
         d1, d2, d3, d4 = st.columns(4)
         d1.metric("プロフィットファクター", f"{overall_metrics['PF']:.2f}", delta=f"{overall_metrics['PF']-1:.2f}")
         d2.metric("勝率", f"{overall_metrics['Win Rate']:.1f}%")
         d3.metric("リスクリワード (R/R)", f"{overall_metrics['Risk Reward']:.2f}")
         d4.metric("総取引回数", f"{overall_metrics['Count']}回")
 
-        # 資産推移グラフ
         st.subheader("資産推移 (キャッシュバック込み)")
         daily_agg = target_df.groupby('Open Time')[['TotalPL_Daily']].sum().reset_index().sort_values('Open Time')
         daily_agg['Cumulative'] = daily_agg['TotalPL_Daily'].cumsum()
@@ -236,7 +227,6 @@ if uploaded_file is not None:
         fig_equity.update_layout(height=350, margin=dict(t=20,b=20,l=20,r=20))
         st.plotly_chart(fig_equity, use_container_width=True)
 
-        # キャッシュバック推移
         if not monthly_cb.empty:
             st.subheader("月別キャッシュバック")
             col_cb1, col_cb2 = st.columns([1, 2])
@@ -249,13 +239,8 @@ if uploaded_file is not None:
 
         st.markdown("---")
 
-        # =========================================================
-        # SECTION 2: 通貨ペア別成績 (By Symbol)
-        # =========================================================
         st.header("2. 通貨ペア別成績 (By Symbol)")
         st.caption("※ここは純粋なトレード成績（CB抜き）で計算されています。")
-
-        # 一覧テーブル
         st.dataframe(
             df_symbol.style.format({
                 "トレード損益": "{:,.0f}",
@@ -269,7 +254,6 @@ if uploaded_file is not None:
             height=500
         )
 
-        # グラフで比較
         st.subheader("通貨別損益比較")
         fig_symbol = px.bar(df_symbol, x='通貨ペア', y='トレード損益', 
                             color='トレード損益', color_continuous_scale='RdYlGn',
